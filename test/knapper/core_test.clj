@@ -321,3 +321,40 @@
     (let [doc "Just text."
           result (core/get-title doc nil)]
       (is (nil? result)))))
+
+;;; ---------------------------------------------------------------------------
+;;; build-link
+;;; ---------------------------------------------------------------------------
+
+(deftest build-link-same-directory
+  (testing "link between docs in the same directory"
+    (let [src {:path "notes/a.md" :source "# A"}
+          tgt {:path "notes/b.md" :source "---\ntitle: B Title\n---\nBody."}
+          link (core/build-link src tgt)]
+      (is (= "B Title" (get link "text")))
+      (is (= "b.md" (get link "href")))
+      (is (nil? (get link "urlencoded"))))))
+
+(deftest build-link-different-directory
+  (testing "link from one directory to another"
+    (let [src {:path "notes/sub/a.md" :source "# A"}
+          tgt {:path "other/b.md" :source "# Target Heading\n\nBody."}
+          link (core/build-link src tgt)]
+      (is (= "Target Heading" (get link "text")))
+      (is (= "../../other/b.md" (get link "href"))))))
+
+(deftest build-link-title-from-filename
+  (testing "link text falls back to filename when no title or heading"
+    (let [src {:path "a.md" :source ""}
+          tgt {:path "folder/my-note.md" :source "Just text."}
+          link (core/build-link src tgt)]
+      (is (= "my-note" (get link "text")))
+      (is (= "folder/my-note.md" (get link "href"))))))
+
+(deftest build-link-serialize-roundtrip
+  (testing "build-link produces a link map that serialize-link renders with angle brackets"
+    (let [src {:path "notes/a.md" :source ""}
+          tgt {:path "notes/b.md" :source "# Hello"}
+          link (core/build-link src tgt)
+          md (core/serialize-link link)]
+      (is (= "[Hello](<b.md>)" md)))))

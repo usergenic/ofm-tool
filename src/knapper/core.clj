@@ -331,3 +331,32 @@
                                 (subs filename 0 dot-idx)
                                 filename)]
               {"text" name-no-ext "type" "filename"})))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Build link between documents
+;;; ---------------------------------------------------------------------------
+
+(defn- relative-path
+  "Compute the relative path from source-path to target-path. Both paths are
+   relative to the same root (the repository)."
+  [source-path target-path]
+  (let [src-parts (butlast (str/split source-path #"/"))
+        tgt-parts (str/split target-path #"/")
+        common (count (take-while identity (map #(= %1 %2) src-parts tgt-parts)))
+        ups (- (count src-parts) common)
+        down (drop common tgt-parts)]
+    (str/join "/" (concat (repeat ups "..") down))))
+
+(defn build-link
+  "Build a link map from a source doc to a target doc. Each doc is a map with
+   \"path\" and \"source\". The link text is the target's title (via get-title),
+   the href is the relative path from source to target. By default urlencoded
+   is not set, so serialize-link will use angle brackets."
+  [source-doc target-doc]
+  (let [src-path (or (get source-doc "path") (get source-doc :path))
+        tgt-path (or (get target-doc "path") (get target-doc :path))
+        tgt-source (or (get target-doc "source") (get target-doc :source) "")
+        title (get-title tgt-source tgt-path)
+        text (or (get title "text") tgt-path)
+        href (relative-path src-path tgt-path)]
+    {"text" text "href" href}))
