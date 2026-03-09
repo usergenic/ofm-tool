@@ -1,9 +1,10 @@
-(ns knapper.core
-  "Utility functions for manipulating Obsidian-flavored Markdown files."
+(ns ofm-tool.core
+  "Utility functions for manipulating Obsidian-flavored Markdown (OFM) files."
   (:require [clojure.java.io :as io]
             [clojure.set :as set]
             [clojure.string :as str]
-            [clj-yaml.core :as yaml]))
+            [clj-yaml.core :as yaml])
+  (:import [java.nio.file FileSystems Files FileVisitOption LinkOption Paths]))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Model
@@ -116,21 +117,28 @@
     ""
     (str/join "\n" (subvec lines start end))))
 
+(defn- line-end-col
+  "Return the column of the last character on a line (1-based), or 0 for empty."
+  [lines line-idx]
+  (let [line (nth lines line-idx)]
+    (count line)))
+
 (defn get-sections
   "Return a list of section maps for the document body. Each section has
-   :heading (string or nil) and :body (string). Heading is nil for content
-   before the first heading. Body is the source below the heading until the
-   next heading of the same level. Body may contain deeper headings (e.g. H1
-   section body can contain H2, H3). Sections are partitioned by the topmost
-   heading level present (e.g. if only H2s exist, split by H2)."
+   :heading (string or nil), :body (string), and :span (map with
+   \"start-line\", \"start-column\", \"end-line\", \"end-column\", all 1-based).
+   Heading is nil for content before the first heading. Body is the source below
+   the heading until the next heading of the same level. Body may contain deeper
+   headings. Sections are partitioned by the topmost heading level present."
   [doc]
   (let [body (get-body doc)
         lines (vec (str/split body #"\r?\n" -1))
         headings (find-headings lines)
         n (count lines)]
     (if (empty? headings)
-      ;; No headings: one section with nil heading and full body
-      [{:heading nil :body body}]
+      [{:heading nil :body body
+        :span {"start-line" 1 "start-column" 1
+               "end-line" n "end-column" (line-end-col lines (dec n))}}]
       (let [min-level (apply min (map :level headings))
             top-headings (sort-by :line-start (filter #(= (:level %) min-level) headings))]
         (loop [sections []
@@ -138,14 +146,24 @@
                prev-end 0]
           (if (nil? h)
             sections
-            (let [;; Intro section: content before this heading (only if first and non-empty)
-                  intro (when (and (= prev-end 0) (< 0 (:line-start h)))
-                          {:heading nil :body (lines->body lines 0 (:line-start h))})
+            (let [intro (when (and (= prev-end 0) (< 0 (:line-start h)))
+                          {:heading nil
+                           :body (lines->body lines 0 (:line-start h))
+                           :span {"start-line" 1 "start-column" 1
+                                  "end-line" (:line-start h)
+                                  "end-column" (line-end-col lines (dec (:line-start h)))}})
                   body-start (inc (:line-end h))
                   next-h (first rest)
                   body-end (if next-h (:line-start next-h) n)
+                  span-end-line (dec body-end)
                   section {:heading (:source h)
-                           :body (lines->body lines body-start body-end)}
+                           :body (lines->body lines body-start body-end)
+                           :span {"start-line" (inc (:line-start h))
+                                  "start-column" 1
+                                  "end-line" (inc span-end-line)
+                                  "end-column" (if (< span-end-line n)
+                                                 (line-end-col lines span-end-line)
+                                                 0)}}
                   new-sections (cond-> sections
                                  intro (conj intro)
                                  true (conj section))]
@@ -260,6 +278,41 @@
     (spit file (str source))
     {:path path :source (str source)}))
 
+(defn load-docs
+  "Return a lazy seq of doc maps {:path _ :source _} for files under the repo
+   root that match the include globs and do not match any exclude glob.
+   repo: map with :root (or \"root\") = folder root path.
+   opts: optional map with
+     :globs       - seq of glob patterns (default [\"**/*.md\" \"*.md\"]).
+     :exclude-globs - seq of glob patterns to exclude (default []).
+   Paths are relative to repo root. File contents are read on demand."
+  ([repo]
+   (load-docs repo {}))
+  ([repo opts]
+   (let [root-str (str (or (:root repo) (get repo "root")))
+         root-path (Paths/get root-str (into-array String []))
+         fs (.getFileSystem root-path)
+         globs (or (:globs opts) (get opts "globs") ["**/*.md" "*.md"])
+         exclude-globs (or (:exclude-globs opts) (get opts "exclude-globs") [])
+         include-matchers (mapv #(.getPathMatcher fs (str "glob:" %)) globs)
+         exclude-matchers (mapv #(.getPathMatcher fs (str "glob:" %)) exclude-globs)
+         path-stream (Files/walk root-path (into-array FileVisitOption []))
+         path-seq (iterator-seq (.iterator path-stream))
+         regular? (fn [p] (Files/isRegularFile p (into-array LinkOption [])))
+         matches-include? (fn [rel] (and (seq include-matchers)
+                                         (some #(.matches % rel) include-matchers)))
+         matches-exclude? (fn [rel] (some #(.matches % rel) exclude-matchers))]
+     (->> path-seq
+          (filter (fn [p]
+                    (let [rel (.relativize root-path p)]
+                      (and (regular? p)
+                           (matches-include? rel)
+                           (not (matches-exclude? rel))))))
+          (map (fn [p]
+                 (let [rel (.relativize root-path p)
+                       path-str (.toString rel)]
+                   (read-doc repo path-str))))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Inter-document markdown links
 ;;; ---------------------------------------------------------------------------
@@ -290,6 +343,43 @@
             {"text" text "href" href})
           (when-let [[_ text href] (re-matches #"\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\s*\)" s)]
             {"text" text "href" href "urlencoded" true})))))
+
+;;; ---------------------------------------------------------------------------
+;;; Extract all links from body
+;;; ---------------------------------------------------------------------------
+
+(def ^:private link-pattern
+  #"\[([^\]]*)\]\(\s*(?:<([^>]*)>|([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?)\s*\)")
+
+(defn get-links
+  "Return a list of link maps for all markdown links in body. Each map has
+   \"text\", \"href\", \"urlencoded\" (true when no angle brackets, absent
+   otherwise), and \"span\" (1-based start/end line and column)."
+  [body]
+  (let [body (str body)
+        lines (vec (str/split body #"\r?\n" -1))]
+    (loop [line-idx 0 results []]
+      (if (>= line-idx (count lines))
+        results
+        (let [line (nth lines line-idx)
+              matcher (re-matcher link-pattern line)
+              line-results (loop [acc []]
+                             (if (.find matcher)
+                               (let [text (.group matcher 1)
+                                     angle-href (.group matcher 2)
+                                     plain-href (.group matcher 3)
+                                     href (or angle-href plain-href)
+                                     start-col (inc (.start matcher))
+                                     end-col (.end matcher)
+                                     span {"start-line"   (inc line-idx)
+                                           "start-column" start-col
+                                           "end-line"     (inc line-idx)
+                                           "end-column"   end-col}
+                                     link (cond-> {"text" text "href" href "span" span}
+                                            plain-href (assoc "urlencoded" true))]
+                                 (recur (conj acc link)))
+                               acc))]
+          (recur (inc line-idx) (into results line-results)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Title
@@ -360,3 +450,82 @@
         text (or (get title "text") tgt-path)
         href (relative-path src-path tgt-path)]
     {"text" text "href" href}))
+
+;;; ---------------------------------------------------------------------------
+;;; Fenced code blocks
+;;; ---------------------------------------------------------------------------
+
+(defn get-codeblocks
+  "Return a list of maps for each fenced code block in the given body string.
+   Each map has \"pragma\" (the info string after the opening ```, or \"\"
+   if none), \"text\" (the content between the fences), and \"span\" (map with
+   \"start-line\", \"start-column\", \"end-line\", \"end-column\", all 1-based,
+   covering the entire block including fences)."
+  [body]
+  (let [lines (vec (str/split (str body) #"\r?\n" -1))
+        n (count lines)]
+    (loop [i 0 blocks []]
+      (if (>= i n)
+        blocks
+        (let [line (nth lines i)]
+          (if-let [[_ fence pragma] (re-matches #"^(`{3,})(.*)" line)]
+            (let [fence-len (count fence)
+                  close-pat (re-pattern (str "^`{" fence-len ",}\\s*$"))
+                  inner (loop [j (inc i) acc []]
+                          (if (>= j n)
+                            {:end n :lines acc}
+                            (if (re-matches close-pat (nth lines j))
+                              {:end (inc j) :lines acc}
+                              (recur (inc j) (conj acc (nth lines j))))))
+                  last-idx (dec (:end inner))
+                  span {"start-line"   (inc i)
+                        "start-column" 1
+                        "end-line"     (inc last-idx)
+                        "end-column"   (count (nth lines (min last-idx (dec n))))}]
+              (recur (:end inner)
+                     (conj blocks {"pragma" (str/trim pragma)
+                                   "text"   (str/join "\n" (:lines inner))
+                                   "span"   span})))
+            (recur (inc i) blocks)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Span replacement
+;;; ---------------------------------------------------------------------------
+
+(defn update-span
+  "Replace the region of body described by span with new-text. Span keys are
+   \"start-line\", \"start-column\", \"end-line\", \"end-column\" (all 1-based).
+   Returns the updated body string."
+  [span new-text body]
+  (let [sl (dec (get span "start-line"))
+        sc (dec (get span "start-column"))
+        el (dec (get span "end-line"))
+        ec (get span "end-column")
+        lines (vec (str/split body #"\r?\n" -1))
+        before (str (str/join "\n" (subvec lines 0 sl))
+                    (when (pos? sl) "\n")
+                    (subs (nth lines sl) 0 sc))
+        after (let [end-line (nth lines el)]
+                (str (subs end-line (min ec (count end-line)))
+                     (when (< el (dec (count lines))) "\n")
+                     (str/join "\n" (subvec lines (inc el)))))]
+    (str before new-text after)))
+
+(defn update-section
+  "Replace a section in the body with new-text. section is a section map as
+   returned by get-sections (must include :span). Returns the updated body."
+  [section new-text body]
+  (update-span (:span section) new-text body))
+
+(defn update-codeblock
+  "Replace a code block in the body with new-text. codeblock is a map as
+   returned by get-codeblocks (must include \"span\"). Returns the updated body."
+  [codeblock new-text body]
+  (update-span (get codeblock "span") new-text body))
+
+(defn update-link
+  "Replace a link in the body. link is a link map as returned by get-links
+   (must include \"span\"). The link is serialized via serialize-link and the
+   span region is replaced. Returns the updated body."
+  [link body]
+  (update-span (get link "span") (serialize-link link) body))

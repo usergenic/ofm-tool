@@ -1,6 +1,6 @@
-(ns knapper.core-test
+(ns ofm-tool.core-test
   (:require [clojure.test :refer [deftest is testing]]
-            [knapper.core :as core]))
+            [ofm-tool.core :as core]))
 
 ;;; ---------------------------------------------------------------------------
 ;;; get-frontmatter / get-body (derived from source)
@@ -99,6 +99,17 @@
       (is (>= (count sections) 1))
       (is (some #(= "# Section" (:heading %)) sections))
       (is (some #(.contains (:body %) "Body.") sections)))))
+
+(deftest get-sections-have-spans
+  (testing "sections include span with line positions"
+    (let [doc "# First\n\nBody one.\n\n# Second\n\nBody two."
+          sections (core/get-sections doc)]
+      (is (= 2 (count sections)))
+      (let [s1 (:span (first sections))
+            s2 (:span (second sections))]
+        (is (= 1 (get s1 "start-line")))
+        (is (= 1 (get s1 "start-column")))
+        (is (= 5 (get s2 "start-line")))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; data-from-frontmatter
@@ -215,7 +226,7 @@
 (deftest read-doc-and-write-doc
   (testing "write-doc and read-doc round-trip"
     (let [tmp-dir (System/getProperty "java.io.tmpdir")
-          repo {:root (str tmp-dir "/knapper-test-" (System/currentTimeMillis))}
+          repo {:root (str tmp-dir "/ofm-tool-test-" (System/currentTimeMillis))}
           path "notes/hello.md"
           source "# Hello\n\nWorld."]
       (try
@@ -233,6 +244,52 @@
   (testing "read-doc returns nil for non-existent file"
     (let [repo {:root (System/getProperty "java.io.tmpdir")}]
       (is (nil? (core/read-doc repo "does-not-exist-12345.md"))))))
+
+(deftest load-docs-default
+  (testing "load-docs returns lazy seq of doc maps for **/*.md by default"
+    (let [tmp-dir (System/getProperty "java.io.tmpdir")
+          root (str tmp-dir "/ofm-tool-load-docs-" (System/currentTimeMillis))
+          repo {:root root}]
+      (try
+        (.mkdirs (clojure.java.io/file root "a"))
+        (.mkdirs (clojure.java.io/file root "a" "b"))
+        (core/write-doc repo "a/one.md" "# One")
+        (core/write-doc repo "a/b/two.md" "# Two")
+        (core/write-doc repo "root.md" "# Root")
+        (spit (clojure.java.io/file root "ignore.txt") "not md")
+        (let [docs (core/load-docs repo)
+              paths (mapv :path docs)
+              sources (mapv :source docs)]
+          (is (= #{"a/one.md" "a/b/two.md" "root.md"} (set paths)))
+          (is (some #(= % "# One") sources))
+          (is (some #(= % "# Two") sources))
+          (is (some #(= % "# Root") sources))
+          (is (nil? (some #(= % "ignore.txt") paths))))
+        (finally
+          (doseq [p ["a/b/two.md" "a/one.md" "root.md" "ignore.txt"]]
+            (clojure.java.io/delete-file (clojure.java.io/file root p) :silently))
+          (.delete (clojure.java.io/file root "a" "b"))
+          (.delete (clojure.java.io/file root "a"))
+          (.delete (clojure.java.io/file root)))))))
+
+(deftest load-docs-with-exclude
+  (testing "load-docs excludes paths matching exclude-globs"
+    (let [tmp-dir (System/getProperty "java.io.tmpdir")
+          root (str tmp-dir "/ofm-tool-load-docs-exclude-" (System/currentTimeMillis))
+          repo {:root root}]
+      (try
+        (.mkdirs (clojure.java.io/file root "drafts"))
+        (core/write-doc repo "drafts/skip.md" "draft")
+        (core/write-doc repo "drafts/keep.md" "keep")
+        (core/write-doc repo "published.md" "pub")
+        (let [docs (core/load-docs repo {:exclude-globs ["drafts/**"]})
+              paths (mapv :path docs)]
+          (is (= ["published.md"] paths)))
+        (finally
+          (doseq [p ["drafts/skip.md" "drafts/keep.md" "published.md"]]
+            (clojure.java.io/delete-file (clojure.java.io/file root p) :silently))
+          (.delete (clojure.java.io/file root "drafts"))
+          (.delete (clojure.java.io/file root)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Inter-document markdown links
@@ -358,3 +415,175 @@
           link (core/build-link src tgt)
           md (core/serialize-link link)]
       (is (= "[Hello](<b.md>)" md)))))
+
+;;; ---------------------------------------------------------------------------
+;;; get-codeblocks
+;;; ---------------------------------------------------------------------------
+
+(deftest get-codeblocks-basic
+  (testing "extracts a single code block with pragma and span"
+    (let [doc "Some text.\n\n```clojure\n(println \"hi\")\n```\n\nMore text."
+          blocks (core/get-codeblocks doc)
+          span (get (first blocks) "span")]
+      (is (= 1 (count blocks)))
+      (is (= "clojure" (get (first blocks) "pragma")))
+      (is (= "(println \"hi\")" (get (first blocks) "text")))
+      (is (= 3 (get span "start-line")))
+      (is (= 1 (get span "start-column")))
+      (is (= 5 (get span "end-line")))
+      (is (= 3 (get span "end-column"))))))
+
+(deftest get-codeblocks-no-pragma
+  (testing "code block with no pragma returns empty string"
+    (let [doc "```\nplain code\n```"
+          blocks (core/get-codeblocks doc)
+          span (get (first blocks) "span")]
+      (is (= 1 (count blocks)))
+      (is (= "" (get (first blocks) "pragma")))
+      (is (= "plain code" (get (first blocks) "text")))
+      (is (= 1 (get span "start-line")))
+      (is (= 3 (get span "end-line"))))))
+
+(deftest get-codeblocks-multiple
+  (testing "extracts multiple code blocks with correct spans"
+    (let [doc "```js\nlet x = 1;\n```\n\nText between.\n\n```python\nprint('hi')\n```"
+          blocks (core/get-codeblocks doc)]
+      (is (= 2 (count blocks)))
+      (is (= "js" (get (first blocks) "pragma")))
+      (is (= "python" (get (second blocks) "pragma")))
+      (is (= 1 (get (get (first blocks) "span") "start-line")))
+      (is (= 3 (get (get (first blocks) "span") "end-line")))
+      (is (= 7 (get (get (second blocks) "span") "start-line")))
+      (is (= 9 (get (get (second blocks) "span") "end-line"))))))
+
+(deftest get-codeblocks-multiline
+  (testing "code block with multiple lines"
+    (let [doc "```\nline 1\nline 2\nline 3\n```"
+          blocks (core/get-codeblocks doc)]
+      (is (= "line 1\nline 2\nline 3" (get (first blocks) "text"))))))
+
+(deftest get-codeblocks-none
+  (testing "returns empty list when no code blocks"
+    (let [doc "Just plain text.\n\nNo code here."]
+      (is (= [] (core/get-codeblocks doc))))))
+
+;;; ---------------------------------------------------------------------------
+;;; update-span
+;;; ---------------------------------------------------------------------------
+
+(deftest update-span-replace-codeblock
+  (testing "replace a code block region using its span"
+    (let [body "Line one.\n\n```js\nold code\n```\n\nLine last."
+          blocks (core/get-codeblocks body)
+          span (get (first blocks) "span")
+          result (core/update-span span "```js\nnew code\n```" body)]
+      (is (= "Line one.\n\n```js\nnew code\n```\n\nLine last." result)))))
+
+(deftest update-span-replace-section
+  (testing "replace a section region using its span"
+    (let [doc "# A\n\nBody A.\n\n# B\n\nBody B."
+          sections (core/get-sections doc)
+          span (:span (second sections))
+          result (core/update-span span "# B\n\nNew body B." doc)]
+      (is (.contains result "Body A."))
+      (is (.contains result "New body B."))
+      (is (not (.contains result "Body B."))))))
+
+(deftest update-span-whole-body
+  (testing "replace the entire body"
+    (let [body "Hello world."
+          span {"start-line" 1 "start-column" 1 "end-line" 1 "end-column" 12}
+          result (core/update-span span "Goodbye." body)]
+      (is (= "Goodbye." result)))))
+
+;;; ---------------------------------------------------------------------------
+;;; update-section / update-codeblock
+;;; ---------------------------------------------------------------------------
+
+(deftest update-section-replaces-section
+  (testing "update-section replaces a section by its span"
+    (let [doc "# A\n\nBody A.\n\n# B\n\nBody B."
+          sections (core/get-sections doc)
+          result (core/update-section (first sections) "# A\n\nNew A." doc)]
+      (is (.contains result "New A."))
+      (is (.contains result "Body B."))
+      (is (not (.contains result "Body A."))))))
+
+(deftest update-codeblock-replaces-block
+  (testing "update-codeblock replaces a code block by its span"
+    (let [body "Before.\n\n```py\nold\n```\n\nAfter."
+          blocks (core/get-codeblocks body)
+          result (core/update-codeblock (first blocks) "```py\nnew\n```" body)]
+      (is (= "Before.\n\n```py\nnew\n```\n\nAfter." result)))))
+
+;;; ---------------------------------------------------------------------------
+;;; get-links
+;;; ---------------------------------------------------------------------------
+
+(deftest get-links-angle-bracket
+  (testing "extracts angle-bracket links with span"
+    (let [body "See [foo](<bar/baz.md>) for details."
+          links (core/get-links body)]
+      (is (= 1 (count links)))
+      (is (= "foo" (get (first links) "text")))
+      (is (= "bar/baz.md" (get (first links) "href")))
+      (is (nil? (get (first links) "urlencoded")))
+      (is (= 1 (get (get (first links) "span") "start-line")))
+      (is (= 5 (get (get (first links) "span") "start-column"))))))
+
+(deftest get-links-plain
+  (testing "extracts plain links with urlencoded true"
+    (let [body "[click](http://example.com)"
+          links (core/get-links body)]
+      (is (= 1 (count links)))
+      (is (= "click" (get (first links) "text")))
+      (is (= "http://example.com" (get (first links) "href")))
+      (is (= true (get (first links) "urlencoded"))))))
+
+(deftest get-links-multiple-per-line
+  (testing "finds multiple links on the same line"
+    (let [body "[a](x.md) and [b](<y.md>)"
+          links (core/get-links body)]
+      (is (= 2 (count links)))
+      (is (= "a" (get (first links) "text")))
+      (is (= "b" (get (second links) "text"))))))
+
+(deftest get-links-multiple-lines
+  (testing "finds links across multiple lines"
+    (let [body "Line 1 [a](x.md)\nLine 2 [b](y.md)"
+          links (core/get-links body)]
+      (is (= 2 (count links)))
+      (is (= 1 (get (get (first links) "span") "start-line")))
+      (is (= 2 (get (get (second links) "span") "start-line"))))))
+
+(deftest get-links-none
+  (testing "returns empty list when no links"
+    (is (= [] (core/get-links "No links here.")))))
+
+;;; ---------------------------------------------------------------------------
+;;; update-link
+;;; ---------------------------------------------------------------------------
+
+(deftest update-link-changes-href
+  (testing "update-link replaces a link in the body"
+    (let [body "See [foo](<old.md>) for info."
+          links (core/get-links body)
+          updated-link (assoc (first links) "href" "new.md")
+          result (core/update-link updated-link body)]
+      (is (= "See [foo](<new.md>) for info." result)))))
+
+(deftest update-link-changes-text
+  (testing "update-link can change link text"
+    (let [body "[old text](file.md)"
+          links (core/get-links body)
+          updated-link (assoc (first links) "text" "new text")
+          result (core/update-link updated-link body)]
+      (is (= "[new text](file.md)" result)))))
+
+(deftest update-link-preserves-surrounding
+  (testing "update-link preserves text around the link"
+    (let [body "Before [a](<x.md>) middle [b](<y.md>) after."
+          links (core/get-links body)
+          updated (assoc (second links) "href" "z.md")
+          result (core/update-link updated body)]
+      (is (= "Before [a](<x.md>) middle [b](<z.md>) after." result)))))

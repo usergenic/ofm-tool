@@ -1,6 +1,11 @@
 {:paths ["src"]
  :tasks
- {test {:extra-paths ["test"]
+ {find {:doc "Find docs under <root>; optionally --frontmatter <expr>, --exclude <glob> (repeatable)"
+        :task (exec 'ofm-tool.cli/find-docs)
+        :org.babashka/cli {:args->opts [:root]
+                          :alias {:f :frontmatter :e :exclude}
+                          :coerce {:exclude [:string]}}}
+  test {:extra-paths ["test"]
         :extra-deps {io.github.cognitect-labs/test-runner
                      {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
         :task (exec 'cognitect.test-runner.api/test)

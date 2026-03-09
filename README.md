@@ -1,8 +1,11 @@
-# Knapper
+---
+thing: THING
+---
+# ofm-tool
 
 ## About
 
-Utility classes and functions for manipulating Obsidian-flavored Markdown files.
+Utility classes and functions for manipulating Obsidian-flavored Markdown (OFM) files.
 
 Written in Clojure.
 
@@ -21,7 +24,13 @@ bb test
 Run a single test by var:
 
 ```bash
-bb test --vars knapper.core-test/hello-test
+bb test --vars ofm-tool.core-test/hello-test
+```
+
+## Commands
+
+```bash
+bb find . --frontmatter '(= (:status %) "pending")'
 ```
 
 ## License
