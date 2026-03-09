@@ -1,7 +1,4 @@
----
-thing: THING
----
-# ofm-tool
+# Obsidian Flavored Markdown Tool (ofm-tool)
 
 ## About
 

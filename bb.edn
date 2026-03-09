@@ -1,10 +1,20 @@
 {:paths ["src"]
  :tasks
- {find {:doc "Find docs under <root>; optionally --frontmatter <expr>, --exclude <glob> (repeatable)"
+ {find {:doc "Find .md files under <root>; optionally --exclude <glob> (repeatable)"
         :task (exec 'ofm-tool.cli/find-docs)
         :org.babashka/cli {:args->opts [:root]
-                          :alias {:f :frontmatter :e :exclude}
+                          :alias {:e :exclude}
                           :coerce {:exclude [:string]}}}
+  filter {:doc "Filter docs by --frontmatter predicate. Paths from positional args (glob-expanded by shell) or stdin (one per line). Emits matching paths to stdout."
+          :task (exec 'ofm-tool.cli/filter-docs)
+          :org.babashka/cli {:args->opts [:path]
+                            :alias {:f :frontmatter}
+                            :coerce {:path []}}}
+  update {:doc "Update frontmatter in markdown file(s). Path as positional arg or paths from stdin (one per line). Use --merge-frontmatter \"key: value\" (YAML fragment) to merge into frontmatter."
+          :task (exec 'ofm-tool.cli/update)
+          :org.babashka/cli {:args->opts [:path]
+                             :alias {:m :merge-frontmatter}
+                             :coerce {:path []}}}
   test {:extra-paths ["test"]
         :extra-deps {io.github.cognitect-labs/test-runner
                      {:git/tag "v0.5.1" :git/sha "dfb30dd"}}

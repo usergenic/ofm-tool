@@ -27,101 +27,142 @@
 
 (deftest find-docs-no-filters
   (testing "find-docs with no --frontmatter or --exclude lists all doc paths"
-    (let [root (make-temp-root)
-          repo {:root root}]
+    (let [root (make-temp-root)]
       (try
         (.mkdirs (clojure.java.io/file root "notes"))
-        (core/write-doc repo "notes/a.md" "# A")
-        (core/write-doc repo "notes/b.md" "# B")
-        (core/write-doc repo "top.md" "# Top")
-        (let [out (capture-find-docs-output {:root root})
-              prefix (str root "/")]
-          (is (= #{(str prefix "notes/a.md") (str prefix "notes/b.md") (str prefix "top.md")} (set out))))
+        (core/write-doc (str root "/notes/a.md") "# A")
+        (core/write-doc (str root "/notes/b.md") "# B")
+        (core/write-doc (str root "/top.md") "# Top")
+        (let [out (capture-find-docs-output {:root root})]
+          (is (= 3 (count out)))
+          (is (some #(str/ends-with? % "notes/a.md") out))
+          (is (some #(str/ends-with? % "notes/b.md") out))
+          (is (some #(str/ends-with? % "top.md") out)))
         (finally
           (cleanup root ["notes/a.md" "notes/b.md" "top.md"] ["notes"]))))))
 
-(deftest find-docs-frontmatter-filter
-  (testing "find-docs with --frontmatter predicate filters by parsed frontmatter"
-    (let [root (make-temp-root)
-          repo {:root root}
-          pending "---\nstatus: pending\ntitle: P\n---\n\nBody."
-          done "---\nstatus: done\ntitle: D\n---\n\nBody."]
+(deftest find-docs-lists-all-md
+  (testing "find-docs lists all .md files regardless of content"
+    (let [root (make-temp-root)]
       (try
-        (core/write-doc repo "pending.md" pending)
-        (core/write-doc repo "done.md" done)
-        (core/write-doc repo "no-fm.md" "# No frontmatter")
-        (let [out (capture-find-docs-output {:root root
-                                             :frontmatter "(= (:status %) \"pending\")"})]
-          (is (= [(str root "/pending.md")] out)))
+        (core/write-doc (str root "/pending.md") "---\nstatus: pending\n---\n")
+        (core/write-doc (str root "/done.md") "---\nstatus: done\n---\n")
+        (core/write-doc (str root "/no-fm.md") "# No frontmatter")
+        (let [out (capture-find-docs-output {:root root})]
+          (is (= 3 (count out)))
+          (is (some #(str/ends-with? % "pending.md") out))
+          (is (some #(str/ends-with? % "done.md") out))
+          (is (some #(str/ends-with? % "no-fm.md") out)))
         (finally
           (cleanup root ["pending.md" "done.md" "no-fm.md"] []))))))
 
 (deftest find-docs-exclude-single
   (testing "find-docs with one --exclude glob filters out matching paths"
-    (let [root (make-temp-root)
-          repo {:root root}]
+    (let [root (make-temp-root)]
       (try
         (.mkdirs (clojure.java.io/file root "drafts"))
-        (core/write-doc repo "drafts/x.md" "x")
-        (core/write-doc repo "published.md" "p")
+        (core/write-doc (str root "/drafts/x.md") "x")
+        (core/write-doc (str root "/published.md") "p")
         (let [out (capture-find-docs-output {:root root
                                              :exclude "drafts/**"})]
-          (is (= [(str root "/published.md")] out)))
+          (is (= 1 (count out)))
+          (is (str/ends-with? (first out) "published.md")))
         (finally
           (cleanup root ["drafts/x.md" "published.md"] ["drafts"]))))))
 
 (deftest find-docs-exclude-multiple
   (testing "find-docs with multiple --exclude options applies all globs"
-    (let [root (make-temp-root)
-          repo {:root root}]
+    (let [root (make-temp-root)]
       (try
         (.mkdirs (clojure.java.io/file root "drafts"))
         (.mkdirs (clojure.java.io/file root "archive"))
-        (core/write-doc repo "drafts/one.md" "d")
-        (core/write-doc repo "archive/old.md" "a")
-        (core/write-doc repo "live.md" "l")
+        (core/write-doc (str root "/drafts/one.md") "d")
+        (core/write-doc (str root "/archive/old.md") "a")
+        (core/write-doc (str root "/live.md") "l")
         (let [out (capture-find-docs-output {:root root
                                              :exclude ["drafts/**" "archive/**"]})]
-          (is (= [(str root "/live.md")] out)))
+          (is (= 1 (count out)))
+          (is (str/ends-with? (first out) "live.md")))
         (finally
           (cleanup root ["drafts/one.md" "archive/old.md" "live.md"] ["drafts" "archive"]))))))
 
-(deftest find-docs-frontmatter-and-exclude
-  (testing "find-docs with --frontmatter and --exclude applies both"
-    (let [root (make-temp-root)
-          repo {:root root}
-          with-status (fn [s] (str "---\nstatus: " s "\n---\n\nBody."))]
+(deftest find-docs-exclude-combined
+  (testing "find-docs with --exclude lists only non-excluded .md files"
+    (let [root (make-temp-root)]
       (try
         (.mkdirs (clojure.java.io/file root "drafts"))
-        (core/write-doc repo "drafts/pending.md" (with-status "pending"))
-        (core/write-doc repo "notes/pending.md" (with-status "pending"))
-        (core/write-doc repo "notes/done.md" (with-status "done"))
         (.mkdirs (clojure.java.io/file root "notes"))
+        (core/write-doc (str root "/drafts/pending.md") "draft")
+        (core/write-doc (str root "/notes/pending.md") "note pending")
+        (core/write-doc (str root "/notes/done.md") "note done")
         (let [out (capture-find-docs-output {:root root
-                                             :frontmatter "(= (:status %) \"pending\")"
                                              :exclude "drafts/**"})]
-          (is (= [(str root "/notes/pending.md")] out)))
+          (is (= 2 (count out)))
+          (is (some #(str/ends-with? % "notes/pending.md") out))
+          (is (some #(str/ends-with? % "notes/done.md") out)))
         (finally
           (cleanup root ["drafts/pending.md" "notes/pending.md" "notes/done.md"] ["drafts" "notes"]))))))
 
 (deftest find-docs-includes-root-in-path
-  (testing "find-docs with root '.' outputs ./path; with absolute root outputs root/path"
-    (let [root (make-temp-root)
-          repo {:root root}]
+  (testing "find-docs outputs doc paths (absolute when root is absolute)"
+    (let [root (make-temp-root)]
       (try
-        (core/write-doc repo "x.md" "# X")
-        (let [out-abs (capture-find-docs-output {:root root})]
-          (is (= [(str root "/x.md")] out-abs)))
+        (core/write-doc (str root "/x.md") "# X")
+        (let [out (capture-find-docs-output {:root root})]
+          (is (= 1 (count out)))
+          (is (str/ends-with? (first out) "x.md")))
         (finally
           (cleanup root ["x.md"] []))))))
 
 (deftest find-docs-one-per-line
   (testing "find-docs prints one path per line with no trailing newline when non-empty"
-    (let [root (make-temp-root)
-          repo {:root root}]
+    (let [root (make-temp-root)]
       (try
-        (core/write-doc repo "single.md" "# One")
+        (core/write-doc (str root "/single.md") "# One")
         (let [raw (with-out-str (cli/find-docs {:root root}))]
-          (is (= (str root "/single.md\n") raw)))
+          (is (str/ends-with? raw "single.md\n"))
+          (is (= 1 (count (str/split-lines raw)))))
         (finally
           (cleanup root ["single.md"] []))))))
+
+;;; ---------------------------------------------------------------------------
+;;; update (merge frontmatter)
+;;; ---------------------------------------------------------------------------
+
+(deftest update-merge-frontmatter-positional-path
+  (testing "update with positional path and --merge-frontmatter merges YAML into file"
+    (let [root (make-temp-root)
+          path (str root "/doc.md")
+          initial "---\ntitle: Old\n---\n\nBody."]
+      (try
+        (core/write-doc path initial)
+        (let [f (clojure.java.io/file path)]
+          (cli/update {:path path
+                       :merge-frontmatter "status: pending"})
+          (let [got (slurp f)
+                fm (core/get-frontmatter got)
+                data (core/data-from-frontmatter fm)]
+            (is (= "Old" (get data :title (get data "title"))))
+            (is (= "pending" (get data :status (get data "status"))))
+            (is (str/includes? got "Body."))))
+        (finally
+          (cleanup root ["doc.md"] []))))))
+
+(deftest update-merge-frontmatter-from-stdin
+  (testing "update with paths from stdin merges frontmatter into each file"
+    (let [root (make-temp-root)
+          p1 (str root "/a.md")
+          p2 (str root "/b.md")]
+      (try
+        (do
+          (core/write-doc p1 "---\nx: 1\n---\n\nA.")
+          (core/write-doc p2 "# B")
+          (with-in-str (str p1 "\n" p2 "\n")
+            (cli/update {:merge-frontmatter "tag: updated"}))
+          (let [d1 (core/data-from-frontmatter (core/get-frontmatter (slurp p1)))
+                d2 (core/data-from-frontmatter (core/get-frontmatter (slurp p2)))]
+            (is (= 1 (get d1 :x (get d1 "x"))))
+            (is (= "updated" (get d1 :tag (get d1 "tag"))))
+            (is (= "updated" (get d2 :tag (get d2 "tag"))))))
+        (finally
+          (cleanup root ["a.md" "b.md"] []))))))

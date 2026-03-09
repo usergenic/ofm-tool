@@ -174,11 +174,14 @@
 (defn data-from-frontmatter
   "Parse frontmatter string as YAML and return the result as a recursive
    map (or other structure for top-level arrays). Returns {} for nil or
-   blank frontmatter. Throws on invalid YAML."
+   blank frontmatter. Returns nil on parse error (invalid YAML)."
   [frontmatter]
   (if (or (nil? frontmatter) (str/blank? frontmatter))
     {}
-    (yaml/parse-string frontmatter)))
+    (try
+      (yaml/parse-string frontmatter)
+      (catch Exception _
+        nil))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; update-frontmatter (merge data into frontmatter, preserve key order)
@@ -212,16 +215,22 @@
   "Return a new frontmatter YAML string from data (the full desired recursive map).
    Keys missing from data are removed from the output. Preserves key order from
    the original frontmatter where keys overlap (recursively). New keys are
-   appended in sorted order. Throws on invalid YAML."
+   appended in sorted order. If the original frontmatter cannot be parsed, the
+   raw frontmatter is preserved and new keys from data are appended."
   [frontmatter data]
-  (let [original (data-from-frontmatter frontmatter)
-        merged   (if (and (map? original) (map? data))
-                   (ordered-merge original data)
-                   (or data original))]
-    (if (empty? merged)
-      ""
-      (str/trim (yaml/generate-string merged
-                                :dumper-options {:flow-style :block})))))
+  (let [original (data-from-frontmatter frontmatter)]
+    (if (nil? original)
+      (let [new-yaml (when (and data (map? data) (seq data))
+                       (str/trim (yaml/generate-string data
+                                   :dumper-options {:flow-style :block})))]
+        (str/trim (str frontmatter (when new-yaml (str "\n" new-yaml)))))
+      (let [merged (if (and (map? original) (map? data))
+                     (ordered-merge original data)
+                     (or data original))]
+        (if (empty? merged)
+          ""
+          (str/trim (yaml/generate-string merged
+                                    :dumper-options {:flow-style :block})))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Set: document + value -> new document
@@ -250,68 +259,79 @@
   (source-from-parts (get-frontmatter doc) (str new-body)))
 
 ;;; ---------------------------------------------------------------------------
-;;; Repository and file I/O
+;;; File I/O
 ;;; ---------------------------------------------------------------------------
 ;;;
-;;; A repository is a map with at least :root (the folder root path).
-;;; A doc from the filesystem is a map with :path (relative to root) and :source.
+;;; A doc is a map with :path and :source. Path is the file path (absolute or
+;;; relative). No repo concept—load a doc from any path.
 
 (defn read-doc
-  "Read a markdown file from the repository. Returns a doc map with :path
-   (relative to repo root) and :source (file contents). Returns nil if the
-   file does not exist."
-  [repo path]
-  (let [root (:root repo)
-        file (io/file root path)]
+  "Read a markdown file at path. Returns a doc map {:path path :source contents}
+   or nil if the file does not exist. Path may be absolute or relative to cwd."
+  [path]
+  (let [file (io/file path)]
     (when (.exists file)
-      {:path   path
+      {:path   (.getCanonicalPath file)
        :source (slurp file)})))
 
 (defn write-doc
-  "Write source text to a markdown file in the repository. Creates parent
-   directories if needed. Returns the doc map {:path path :source source}."
-  [repo path source]
-  (let [root (:root repo)
-        file (io/file root path)]
+  "Write source to path. Creates parent directories if needed. Returns
+   {:path path :source source}. Path may be absolute or relative to cwd."
+  [path source]
+  (let [file (io/file path)]
     (when-let [parent (.getParentFile file)]
       (.mkdirs parent))
     (spit file (str source))
-    {:path path :source (str source)}))
+    {:path (.getCanonicalPath file) :source (str source)}))
+
+(defn- walk-paths
+  "Return a lazy seq of canonical path strings for files under root matching
+   include globs and not matching exclude globs. Does not read file contents."
+  [root-str globs exclude-globs]
+  (let [root-path (Paths/get root-str (into-array String []))
+        fs (.getFileSystem root-path)
+        include-matchers (mapv #(.getPathMatcher fs (str "glob:" %)) globs)
+        exclude-matchers (mapv #(.getPathMatcher fs (str "glob:" %)) exclude-globs)
+        path-stream (Files/walk root-path (into-array FileVisitOption []))
+        path-seq (iterator-seq (.iterator path-stream))
+        regular? (fn [p] (Files/isRegularFile p (into-array LinkOption [])))
+        matches-include? (fn [rel] (and (seq include-matchers)
+                                        (some #(.matches % rel) include-matchers)))
+        matches-exclude? (fn [rel] (some #(.matches % rel) exclude-matchers))]
+    (->> path-seq
+         (filter (fn [p]
+                   (let [rel (.relativize root-path p)]
+                     (and (regular? p)
+                          (matches-include? rel)
+                          (not (matches-exclude? rel))))))
+         (map (fn [p] (.getCanonicalPath (.toFile p)))))))
+
+(defn find-paths
+  "Return a lazy seq of canonical path strings for markdown files under root.
+   root: directory path to search (string).
+   opts: optional map with
+     :globs         - seq of glob patterns (default [\"**/*.md\" \"*.md\"]).
+     :exclude-globs - seq of glob patterns to exclude (default [])."
+  ([root]
+   (find-paths root {}))
+  ([root opts]
+   (let [root-str (str root)
+         globs (or (:globs opts) ["**/*.md" "*.md"])
+         exclude-globs (or (:exclude-globs opts) [])]
+     (walk-paths root-str globs exclude-globs))))
 
 (defn load-docs
-  "Return a lazy seq of doc maps {:path _ :source _} for files under the repo
-   root that match the include globs and do not match any exclude glob.
-   repo: map with :root (or \"root\") = folder root path.
+  "Return a lazy seq of doc maps {:path _ :source _} for files under root that
+   match the include globs and do not match any exclude glob.
+   root: directory path to search (string).
    opts: optional map with
-     :globs       - seq of glob patterns (default [\"**/*.md\" \"*.md\"]).
+     :globs         - seq of glob patterns (default [\"**/*.md\" \"*.md\"]).
      :exclude-globs - seq of glob patterns to exclude (default []).
-   Paths are relative to repo root. File contents are read on demand."
-  ([repo]
-   (load-docs repo {}))
-  ([repo opts]
-   (let [root-str (str (or (:root repo) (get repo "root")))
-         root-path (Paths/get root-str (into-array String []))
-         fs (.getFileSystem root-path)
-         globs (or (:globs opts) (get opts "globs") ["**/*.md" "*.md"])
-         exclude-globs (or (:exclude-globs opts) (get opts "exclude-globs") [])
-         include-matchers (mapv #(.getPathMatcher fs (str "glob:" %)) globs)
-         exclude-matchers (mapv #(.getPathMatcher fs (str "glob:" %)) exclude-globs)
-         path-stream (Files/walk root-path (into-array FileVisitOption []))
-         path-seq (iterator-seq (.iterator path-stream))
-         regular? (fn [p] (Files/isRegularFile p (into-array LinkOption [])))
-         matches-include? (fn [rel] (and (seq include-matchers)
-                                         (some #(.matches % rel) include-matchers)))
-         matches-exclude? (fn [rel] (some #(.matches % rel) exclude-matchers))]
-     (->> path-seq
-          (filter (fn [p]
-                    (let [rel (.relativize root-path p)]
-                      (and (regular? p)
-                           (matches-include? rel)
-                           (not (matches-exclude? rel))))))
-          (map (fn [p]
-                 (let [rel (.relativize root-path p)
-                       path-str (.toString rel)]
-                   (read-doc repo path-str))))))))
+   Paths in returned docs are absolute (canonical). File contents read on demand."
+  ([root]
+   (load-docs root {}))
+  ([root opts]
+   (map read-doc (find-paths root opts))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Inter-document markdown links
@@ -427,8 +447,7 @@
 ;;; ---------------------------------------------------------------------------
 
 (defn- relative-path
-  "Compute the relative path from source-path to target-path. Both paths are
-   relative to the same root (the repository)."
+  "Compute the relative path from source-path to target-path. Both are file paths."
   [source-path target-path]
   (let [src-parts (butlast (str/split source-path #"/"))
         tgt-parts (str/split target-path #"/")

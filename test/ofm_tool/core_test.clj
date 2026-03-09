@@ -1,5 +1,6 @@
 (ns ofm-tool.core-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [ofm-tool.core :as core]))
 
 ;;; ---------------------------------------------------------------------------
@@ -220,51 +221,51 @@
       (is (= "---\ntitle: X\n---\nNew body." doc2)))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Repository and file I/O
+;;; File I/O
 ;;; ---------------------------------------------------------------------------
 
 (deftest read-doc-and-write-doc
   (testing "write-doc and read-doc round-trip"
     (let [tmp-dir (System/getProperty "java.io.tmpdir")
-          repo {:root (str tmp-dir "/ofm-tool-test-" (System/currentTimeMillis))}
-          path "notes/hello.md"
+          root (str tmp-dir "/ofm-tool-test-" (System/currentTimeMillis))
+          path (str root "/notes/hello.md")
           source "# Hello\n\nWorld."]
       (try
-        (let [written (core/write-doc repo path source)
-              read-back (core/read-doc repo path)]
-          (is (= path (:path written)))
+        (let [written (core/write-doc path source)
+              read-back (core/read-doc path)]
+          (is (str/ends-with? (:path written) "notes/hello.md"))
           (is (= source (:source written)))
-          (is (= path (:path read-back)))
+          (is (str/ends-with? (:path read-back) "notes/hello.md"))
           (is (= source (:source read-back))))
         (finally
-          (clojure.java.io/delete-file (clojure.java.io/file (:root repo) path) :silently)
-          (.delete (clojure.java.io/file (:root repo) "notes")))))))
+          (clojure.java.io/delete-file (clojure.java.io/file path) :silently)
+          (.delete (clojure.java.io/file (str root "/notes"))))))))
 
 (deftest read-doc-missing-file
   (testing "read-doc returns nil for non-existent file"
-    (let [repo {:root (System/getProperty "java.io.tmpdir")}]
-      (is (nil? (core/read-doc repo "does-not-exist-12345.md"))))))
+    (is (nil? (core/read-doc (str (System/getProperty "java.io.tmpdir") "/does-not-exist-12345.md"))))))
 
 (deftest load-docs-default
   (testing "load-docs returns lazy seq of doc maps for **/*.md by default"
     (let [tmp-dir (System/getProperty "java.io.tmpdir")
-          root (str tmp-dir "/ofm-tool-load-docs-" (System/currentTimeMillis))
-          repo {:root root}]
+          root (str tmp-dir "/ofm-tool-load-docs-" (System/currentTimeMillis))]
       (try
         (.mkdirs (clojure.java.io/file root "a"))
         (.mkdirs (clojure.java.io/file root "a" "b"))
-        (core/write-doc repo "a/one.md" "# One")
-        (core/write-doc repo "a/b/two.md" "# Two")
-        (core/write-doc repo "root.md" "# Root")
+        (core/write-doc (str root "/a/one.md") "# One")
+        (core/write-doc (str root "/a/b/two.md") "# Two")
+        (core/write-doc (str root "/root.md") "# Root")
         (spit (clojure.java.io/file root "ignore.txt") "not md")
-        (let [docs (core/load-docs repo)
+        (let [docs (core/load-docs root)
               paths (mapv :path docs)
               sources (mapv :source docs)]
-          (is (= #{"a/one.md" "a/b/two.md" "root.md"} (set paths)))
+          (is (= 3 (count paths)))
+          (is (some #(str/ends-with? % "a/one.md") paths))
+          (is (some #(str/ends-with? % "a/b/two.md") paths))
+          (is (some #(str/ends-with? % "root.md") paths))
           (is (some #(= % "# One") sources))
           (is (some #(= % "# Two") sources))
-          (is (some #(= % "# Root") sources))
-          (is (nil? (some #(= % "ignore.txt") paths))))
+          (is (some #(= % "# Root") sources)))
         (finally
           (doseq [p ["a/b/two.md" "a/one.md" "root.md" "ignore.txt"]]
             (clojure.java.io/delete-file (clojure.java.io/file root p) :silently))
@@ -275,16 +276,16 @@
 (deftest load-docs-with-exclude
   (testing "load-docs excludes paths matching exclude-globs"
     (let [tmp-dir (System/getProperty "java.io.tmpdir")
-          root (str tmp-dir "/ofm-tool-load-docs-exclude-" (System/currentTimeMillis))
-          repo {:root root}]
+          root (str tmp-dir "/ofm-tool-load-docs-exclude-" (System/currentTimeMillis))]
       (try
         (.mkdirs (clojure.java.io/file root "drafts"))
-        (core/write-doc repo "drafts/skip.md" "draft")
-        (core/write-doc repo "drafts/keep.md" "keep")
-        (core/write-doc repo "published.md" "pub")
-        (let [docs (core/load-docs repo {:exclude-globs ["drafts/**"]})
+        (core/write-doc (str root "/drafts/skip.md") "draft")
+        (core/write-doc (str root "/drafts/keep.md") "keep")
+        (core/write-doc (str root "/published.md") "pub")
+        (let [docs (core/load-docs root {:exclude-globs ["drafts/**"]})
               paths (mapv :path docs)]
-          (is (= ["published.md"] paths)))
+          (is (= 1 (count paths)))
+          (is (str/ends-with? (first paths) "published.md")))
         (finally
           (doseq [p ["drafts/skip.md" "drafts/keep.md" "published.md"]]
             (clojure.java.io/delete-file (clojure.java.io/file root p) :silently))
