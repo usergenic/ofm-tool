@@ -2,7 +2,8 @@
   "CLI entrypoints for ofm-tool tasks."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
-            [ofm-tool.core :as core])
+            [ofm-tool.core :as core]
+            [ofm-tool.dql :as dql])
   (:import [java.nio.file Paths]))
 
 (defn- exclude-globs-from-opts
@@ -101,3 +102,110 @@
                       new-source (core/set-frontmatter source new-fm)]
                   (spit f new-source))))
             paths))))
+
+;;; ---------------------------------------------------------------------------
+;;; dataview (DQL over vault)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; The `dataview` task evaluates a DQL query over a vault rooted at
+;;; --vault-root/-r. It currently supports emitting results as JSONL, where
+;;; each line is one JSON object row from the query result.
+
+(defn- json-escape-string
+  "Minimal JSON string escaping for common characters."
+  [s]
+  (-> (str s)
+      (str/replace "\\" "\\\\")
+      (str/replace "\"" "\\\"")
+      (str/replace "\b" "\\b")
+      (str/replace "\f" "\\f")
+      (str/replace "\n" "\\n")
+      (str/replace "\r" "\\r")
+      (str/replace "\t" "\\t")))
+
+(defn- to-json
+  "Serialize a Clojure value to a JSON string (minimal subset sufficient for DQL rows)."
+  [v]
+  (cond
+    (nil? v) "null"
+    (true? v) "true"
+    (false? v) "false"
+    (number? v) (str v)
+    (string? v) (str "\"" (json-escape-string v) "\"")
+    (keyword? v) (to-json (name v))
+    (map? v)
+    (str "{"
+         (str/join
+          ","
+          (for [[k val] v
+                :let [k-str (if (keyword? k) (name k) (str k))]]
+            (str "\"" (json-escape-string k-str) "\":" (to-json val))))
+         "}")
+    (sequential? v)
+    (str "[" (str/join "," (map to-json v)) "]")
+    :else
+    ;; Fallback: stringify and encode as JSON string
+    (to-json (str v))))
+
+(defn dataview
+  "Run a Dataview Query Language (DQL) query over a vault.
+
+   Options:
+   - :vault-root / :r   - vault root directory (defaults to \".\")
+   - :source-path / :s  - path of the document containing the query (optional,
+                          currently unused but reserved for future features)
+   - :query / :q        - DQL query string (required)
+   - :format / :f       - output format, currently only \"jsonl\" (default).
+
+   For \"jsonl\", each result row from the query is emitted as a JSON object
+   on its own line."
+  [opts]
+  (let [vault-root (or (:vault-root opts) (:r opts) ".")
+        query-str  (or (:query opts) (:q opts))
+        format*    (some-> (or (:format opts) (:f opts) "jsonl")
+                           str/lower-case
+                           str/trim)]
+    (when (str/blank? (str query-str))
+      (throw (ex-info "Missing --query (or -q)" {})))
+    (when-not (= format* "jsonl")
+      (throw (ex-info (str "Unsupported --format: " format* ". Only \"jsonl\" is supported currently.")
+                      {:format format*})))
+    (let [root-str (str vault-root)
+          ;; Use canonical root path so that relativizing against canonical
+          ;; doc paths from core/find-paths yields stable vault-relative paths.
+          root-canon (.getCanonicalPath (io/file root-str))
+          root-path  (.toAbsolutePath (.normalize (Paths/get root-canon (into-array String []))))
+          ;; Load docs under vault-root and normalize their :path to be
+          ;; vault-root-relative strings so DQL FROM \"some/path\" behaves
+          ;; like Dataview (paths are rooted at the vault root).
+          doc-paths (core/find-paths root-str)
+          docs      (map (fn [abs-path]
+                           (when-let [{:keys [source]} (core/read-doc abs-path)]
+                             (let [doc-path (Paths/get abs-path (into-array String []))
+                                   rel      (.relativize root-path doc-path)
+                                   rel-str  (.toString rel)
+                                   f        (io/file abs-path)
+                                   mtime    (.lastModified f)]
+                               {:path          rel-str
+                                :source        source
+                                :file-metadata {"mtime" mtime
+                                                "ctime" mtime}})))
+                         doc-paths)
+          ;; Filter out any nils in case read-doc failed for some path.
+          docs      (remove nil? docs)
+          ast       (dql/parse-query query-str)
+          rows      (dql/query query-str docs)
+          ;; For TASK queries, project down to the fields we want to expose
+          ;; on the CLI: body, checked, and file; check-mark is only included
+          ;; when it is something other than a space or \"x\".
+          rows      (if (= :task (:type ast))
+                      (map (fn [t]
+                             (cond-> {"body"   (get t "body")
+                                      "checked" (get t "checked")
+                                      "file"    (get t "file")}
+                               (not (#{" " "x"} (str (get t "check-mark"))))
+                               (assoc "check-mark" (get t "check-mark"))))
+                           rows)
+                      rows)]
+      (doseq [row rows]
+        (println (to-json row))))))

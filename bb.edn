@@ -15,6 +15,13 @@
           :org.babashka/cli {:args->opts [:path]
                              :alias {:m :merge-frontmatter}
                              :coerce {:path []}}}
+  dataview {:doc "Run a Dataview (DQL) query over a vault"
+            :task (exec 'ofm-tool.cli/dataview)
+            :org.babashka/cli {:args->opts [:query]
+                               :alias {:r :vault-root
+                                       :s :source-path
+                                       :q :query
+                                       :f :format}}}
   test {:extra-paths ["test"]
         :extra-deps {io.github.cognitect-labs/test-runner
                      {:git/tag "v0.5.1" :git/sha "dfb30dd"}}

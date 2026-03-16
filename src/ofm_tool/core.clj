@@ -471,6 +471,466 @@
     {"text" text "href" href}))
 
 ;;; ---------------------------------------------------------------------------
+;;; Obsidian wikilink resolution
+;;; ---------------------------------------------------------------------------
+;;;
+;;; Wikilinks are of the form [[note name]], [[note name|alias]] or
+;;; [[subdir/note name]]. resolve-wikilink chooses the best matching doc path
+;;; from a set of candidate markdown paths, given the originating document path.
+
+(def ^:private wikilink-pattern
+  "Matches Obsidian-style wikilinks [[...]] in a line. Captures the inner content
+   (target or target|alias)."
+  #"\[\[([^\]]+)\]\]")
+
+(defn get-wikilinks-from-body
+  "Return a list of wikilink markup strings for every [[...]] in the body.
+   Each element is the full wikilink e.g. \"[[note]]\" or \"[[note|alias]]\",
+   suitable for passing to resolve-wikilink."
+  [body]
+  (let [body (str body)
+        lines (str/split body #"\r?\n" -1)]
+    (mapcat (fn [line]
+              (map first (re-seq wikilink-pattern line)))
+            lines)))
+
+(defn- basename-no-ext
+  "Return the basename of path without extension."
+  [path]
+  (when path
+    (let [filename (last (str/split (str path) #"[/\\]"))
+          dot-idx (str/last-index-of filename ".")]
+      (if (and dot-idx (pos? dot-idx))
+        (subs filename 0 dot-idx)
+        filename))))
+
+(defn- dirname
+  "Return the directory portion of path (without trailing slash), or \"\" if none."
+  [path]
+  (when path
+    (let [s (str path)
+          idx (str/last-index-of s "/")]
+      (if (or (nil? idx) (neg? idx)) "" (subs s 0 idx)))))
+
+(defn- normalize-wikilink-target
+  "Given full wikilink markup like \"[[note|alias]]\" or raw target, return the
+   target part (before any |, without brackets), trimmed."
+  [s]
+  (let [s (str/trim (str s))
+        s (-> s
+              (str/replace #"^\[\[" "")
+              (str/replace #"\]\]$" ""))]
+    (-> (str/split s #"\|" 2)
+        first
+        str/trim)))
+
+(defn resolve-wikilink
+  "Resolve an Obsidian-style wikilink to a document path.
+
+   paths       : seq of candidate markdown file paths (strings).
+   source-path : path of the originating document (string).
+   wikilink    : wikilink markup or target text, e.g. \"[[note]]\",
+                 \"[[note|alias]]\" or \"[[dir/note]]\".
+
+   Resolution rules (simplified):
+   1. Extract target part before any |, strip brackets.
+   2. If target contains a '/', treat it as a relative path from the source
+      directory; append .md when there is no extension and return the first
+      matching path in `paths`.
+   3. Otherwise treat target as a note name and find all paths whose basename
+      without extension equals the target. If exactly one match, return it.
+   4. If multiple matches, prefer the one in the same directory as source-path,
+      otherwise return the first match in `paths` order.
+   Returns nil when no match is found."
+  [paths source-path wikilink]
+  (let [paths (seq paths)
+        target (normalize-wikilink-target wikilink)]
+    (when (and paths (not (str/blank? target)))
+      (let [src-dir (dirname source-path)]
+        (if (str/includes? target "/")
+          ;; Path-like target: relative to source directory
+          (let [has-ext? (str/includes? (last (str/split target #"/")) ".")
+                rel (if has-ext? target (str target ".md"))
+                candidate (str (when (not (str/blank? src-dir))
+                                 (str src-dir "/"))
+                               rel)
+                candidate-lc (str/lower-case candidate)]
+            (some #(when (= (str/lower-case %) candidate-lc) %) paths))
+          ;; Note-name target: match by basename (no extension), case-insensitive
+          (let [target-lc (str/lower-case target)
+                matches (filter #(= (str/lower-case (str (basename-no-ext %))) target-lc) paths)]
+            (cond
+              (empty? matches) nil
+              (= 1 (count matches)) (first matches)
+              :else
+              (let [same-dir (filter #(= (dirname %) src-dir) matches)]
+                (or (first same-dir)
+                    (first matches))))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Tags
+;;; ---------------------------------------------------------------------------
+;;;
+;;; Tags can appear in frontmatter (under a \"tags\" key) and inline in the
+;;; body as #tag tokens. get-tags merges both sources.
+
+(def ^:private body-tag-pattern
+  "Regex that matches inline tags in a line of body text.
+   A tag is # followed by a leading alphanumeric character and then one or
+   more non-space, non-# characters. We require the # not be preceded by a
+   word character so we don't treat things like foo#bar as a tag, and we
+   require an alphanumeric after # so a bare '#' is not a tag."
+  #"(?<!\w)#([A-Za-z0-9][^\s#]*)")
+
+(defn get-tags-from-body
+  "Return a list of maps for each inline tag in the markdown body string.
+   Each map has:
+   - \"tag\"  : the tag text without the leading '#'
+   - \"span\" : map with \"start-line\", \"start-column\", \"end-line\",
+               \"end-column\" (all 1-based) covering the entire #tag token."
+  [body]
+  (let [body (str body)
+        lines (vec (str/split body #"\r?\n" -1))]
+    (loop [line-idx 0 results []]
+      (if (>= line-idx (count lines))
+        results
+        (let [line (nth lines line-idx)
+              matcher (re-matcher body-tag-pattern line)
+              line-num (inc line-idx)
+              line-results (loop [acc []]
+                             (if (.find matcher)
+                               (let [start (.start matcher)
+                                     end (.end matcher)
+                                     raw  (str/trim (.group matcher 1))
+                                     ;; Strip common trailing punctuation like '.' or ',' from tag
+                                     tag  (str/replace raw #"[.,!?;:]+$" "")
+                                     span {"start-line"   line-num
+                                           "start-column" (inc start)
+                                           "end-line"     line-num
+                                           "end-column"   end}]
+                                 (recur (conj acc {"tag" tag "span" span})))
+                               acc))]
+          (recur (inc line-idx) (into results line-results)))))))
+
+(defn- normalize-frontmatter-tags
+  "Given the parsed frontmatter data map, return a vector of tag strings
+   from the :tags or \"tags\" key, or [] when absent. A non-sequential
+   value is treated as a single tag."
+  [fm-data]
+  (let [raw (or (get fm-data :tags)
+                (get fm-data "tags"))]
+    (cond
+      (nil? raw) []
+      (sequential? raw) (->> raw (map str) (remove str/blank?) vec)
+      :else [(str raw)])))
+
+(defn get-tags
+  "Return a vector of tag strings for the given document source string.
+   Tags are collected from:
+   - Frontmatter \"tags\" key (value may be a single value or a sequence)
+   - Inline body tags (#tag) via get-tags-from-body.
+   The returned vector preserves order: all frontmatter tags first, then
+   inline tags in document order."
+  [source]
+  (let [source (str source)
+        fm-data (data-from-frontmatter (get-frontmatter source))
+        fm-data (when (map? fm-data) fm-data)
+        fm-tags (normalize-frontmatter-tags (or fm-data {}))
+        body (get-body source)
+        body-tags (map #(get % "tag") (get-tags-from-body body))]
+    (vec (concat fm-tags body-tags))))
+
+;;; ---------------------------------------------------------------------------
+;;; Inline fields (OFM body)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; Inline fields are key:: value pairs, either plain at line start or
+;;; bracketed: [name:: value]. Each returned map has "name", "value", and
+;;; "span" (1-based line/column).
+
+(def ^:private bracketed-inline-field-pattern
+  #"\[([^\]]+?)::\s*([^\]]*)\]")
+
+(def ^:private plain-inline-field-pattern
+  #"^\s*([^\[\]]+?)::\s*(.*)$")
+
+(def ^:private task-line-pattern
+  "Matches a line that is a task (checkbox list item). A valid task line is:
+   - bullet (-, * or +), followed by
+   - a space, then a checkbox [ ] / [x] / [*] etc. where exactly one character
+     appears between [ and ], and
+   - either end-of-line or at least one space before the task body text.
+
+   This intentionally does NOT match markdown links like:
+     - [Link](path/to/file.md)
+   because there is no space between ] and ( in that case."
+  #"^\s*[-*+]\s+\[(.)\](?:\s+(.*))?$")
+
+(defn get-inline-fields
+  "Return a list of maps for each inline field in the markdown body.
+   Each map has \"name\", \"value\", and \"span\" (map with \"start-line\",
+   \"start-column\", \"end-line\", \"end-column\", all 1-based).
+   Handles plain (line-start) form 'name:: value' and bracketed form
+   '[name:: value]'. Name and value are trimmed.
+   Lines that are tasks (checkbox list items) are skipped so that inline
+   fields inside tasks are not included here; use the task map's
+   \"inline-fields\" (from get-inline-fields on the task body) for those."
+  [body]
+  (let [body (str body)
+        lines (vec (str/split body #"\r?\n" -1))]
+    (loop [line-idx 0 results []]
+      (if (>= line-idx (count lines))
+        results
+        (let [line (nth lines line-idx)
+              line-num (inc line-idx)]
+          (if (re-matches task-line-pattern line)
+            ;; Skip task lines: fields on tasks belong to the task's body only
+            (recur (inc line-idx) results)
+            (let [;; Bracketed: [name:: value] (anywhere on line)
+                  bracketed (loop [acc [] m (re-matcher bracketed-inline-field-pattern line)]
+                          (if (.find m)
+                            (recur (conj acc {:name (str/trim (.group m 1))
+                                              :value (str/trim (.group m 2))
+                                              :start-col (inc (.start m))
+                                              :end-col (.end m)})
+                                   m)
+                            acc))
+              ;; Plain: whole line is optional spaces + name:: value (name has no [ or ])
+              plain (when-let [[_ name-g value-g] (re-matches plain-inline-field-pattern line)]
+                      (when (seq name-g)
+                        {:name (str/trim name-g)
+                         :value (str/trim value-g)
+                         :start-col 1
+                         :end-col (max 1 (count line))}))
+              ;; Merge and sort by start-col for document order
+              line-results (cond-> (vec (sort-by :start-col bracketed))
+                            plain (conj {:name (:name plain)
+                                         :value (:value plain)
+                                         :start-col (:start-col plain)
+                                         :end-col (:end-col plain)}))
+              sorted (sort-by :start-col line-results)
+              with-span (map (fn [r]
+                               {"name"  (:name r)
+                                "value" (:value r)
+                                "span"  {"start-line"   line-num
+                                         "start-column" (:start-col r)
+                                         "end-line"     line-num
+                                         "end-column"   (:end-col r)}})
+                             sorted)]
+              (recur (inc line-idx) (into results with-span)))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Tasks (OFM body)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; A task is a list item with a checkbox: bullet, then [ ] (unchecked) or
+;;; [x] / [*] etc. (checked). Each returned map has "body", "checked",
+;;; "check-mark", "span", and "inline-fields" (from get-inline-fields on body).
+
+(defn get-tasks
+  "Return a list of maps for each task (checkbox list item) in the markdown body.
+   Each map has \"body\" (the task description after the checkbox), \"checked\"
+   (true when the checkbox content is non-blank, e.g. [x] or [*]), \"check-mark\"
+   (the raw content inside the brackets, e.g. \" \", \"x\", \"*\"), \"span\"
+   (map with \"start-line\", \"start-column\", \"end-line\", \"end-column\",
+   all 1-based, covering the entire task line), and \"inline-fields\"
+   (list of inline field maps from get-inline-fields applied to the task body)."
+  [body]
+  (let [body (str body)
+        lines (vec (str/split body #"\r?\n" -1))]
+    (loop [line-idx 0 results []]
+      (if (>= line-idx (count lines))
+        results
+        (let [line (nth lines line-idx)
+              line-num (inc line-idx)]
+          (if-let [[_ check-mark task-text] (re-matches task-line-pattern line)]
+            (let [task-body (str/trim task-text)
+                  mark (str check-mark)
+                  checked (not (str/blank? (str/trim mark)))
+                  span {"start-line"   line-num
+                        "start-column" 1
+                        "end-line"     line-num
+                        "end-column"   (max 1 (count line))}]
+              (recur (inc line-idx)
+                     (conj results {"body"          task-body
+                                    "checked"       checked
+                                    "check-mark"    mark
+                                    "span"          span
+                                    "inline-fields" (get-inline-fields task-body)})))
+            (recur (inc line-idx) results)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Data (merged frontmatter + inline fields)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; get-data merges top-level frontmatter properties with inline fields from
+;;; the body. When the same key appears in frontmatter and/or multiple inline
+;;; fields, the value is a list of all values; otherwise the value is the single
+;;; value.
+
+(defn- data-key-str
+  "Return a string key for use in the merged data map."
+  [k]
+  (if (keyword? k) (name k) (str k)))
+
+(defn get-data
+  "Return a map merging frontmatter and inline fields from the document source.
+   Top-level frontmatter keys and inline field names are merged. When the same
+   key appears in frontmatter and/or one or more inline fields, the value is a
+   list of all values in order (frontmatter first, then inline fields in
+   document order); when a key appears only once, the value is that single
+   value. Keys in the returned map are strings. Returns {} when source has no
+   frontmatter and no inline fields, or when frontmatter is invalid."
+  [source]
+  (let [source (str source)
+        fm (data-from-frontmatter (get-frontmatter source))
+        fm (when (map? fm) fm)
+        body (get-body source)
+        fields (get-inline-fields body)
+        ;; Collect all values by string key (frontmatter first, then fields in order)
+        add-value (fn [acc k v]
+                    (if (nil? v) acc
+                        (update acc (data-key-str k) (fnil conj []) v)))
+        key->values (reduce (fn [acc f]
+                              (add-value acc (get f "name") (get f "value")))
+                            (reduce-kv add-value {} (or fm {}))
+                            fields)]
+    (into {} (for [[k vs] key->values]
+               [k (if (= 1 (count vs)) (first vs) (vec vs))]))))
+
+;;; ---------------------------------------------------------------------------
+;;; Select (JMESPath over document maps)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; select applies a JMESPath query to each document in an iterable and
+;;; returns a lazy seq of results. Each document map should have "path",
+;;; "data", "body", "frontmatter", "tasks" (or keyword keys).
+
+(defn- doc->string-keys
+  "Normalize a document map to string keys for JMESPath (path, data, body, frontmatter, tasks)."
+  [doc]
+  (reduce (fn [m k]
+            (let [v (or (get doc k) (get doc (name k)))]
+              (if (some? v) (assoc m (name k) v) m)))
+          {}
+          [:path :data :body :frontmatter :tasks]))
+
+(defn- jmespath-tokens
+  "Parse a JMESPath query into tokens: identifiers, [*], or [n]."
+  [query]
+  (re-seq #"[a-zA-Z_][a-zA-Z0-9_-]*|\[\*\]|\[\d+\]" (str query)))
+
+(defn- get-key [node k]
+  (when (map? node) (or (get node k) (get node (keyword k)))))
+
+(defn- get-nth [node n]
+  (when (sequential? node) (nth node n nil)))
+
+(defn- jmespath-eval-one
+  "Apply one token to current value; returns new value(s) as a seq (for [*] we return multiple)."
+  [current token]
+  (cond
+    (= token "[*]")
+    (if (sequential? current) current [])
+    (re-matches #"\[\d+\]" token)
+    (let [n (Long/parseLong (subs token 1 (dec (count token))))]
+      (when-let [v (get-nth current n)] [v]))
+    (str/blank? token) [current]
+    :else (when-let [v (get-key current token)] [v])))
+
+(defn- jmespath-eval*
+  "Evaluate tokens against input; returns the final value (or seq for projection)."
+  [input tokens]
+  (reduce (fn [current token]
+            (if (nil? current)
+              nil
+              (let [next-vals (jmespath-eval-one current token)]
+                (when (seq next-vals)
+                  (if (= (count next-vals) 1)
+                    (first next-vals)
+                    next-vals)))))
+          input
+          tokens))
+
+(defn- jmespath-eval-project
+  "When tokens contain [*], project: for each element apply rest of tokens and collect."
+  [input tokens]
+  (loop [current input
+         [token & rest] tokens]
+    (if (nil? token)
+      current
+      (if (= token "[*]")
+        (when (sequential? current)
+          (mapv #(jmespath-eval-project % rest) current))
+        (let [next-vals (jmespath-eval-one current token)]
+          (when (and (seq next-vals) (first next-vals))
+            (recur (first next-vals) rest)))))))
+
+(defn- split-top-level-commas
+  "Split s by commas that are at brace depth 0 (commas inside {} are not split)."
+  [s]
+  (loop [i 0 depth 0 start 0 acc []]
+    (if (>= i (count s))
+      (cond-> acc
+        (< start (count s)) (conj (str/trim (subs s start))))
+      (let [c (nth s i)]
+        (case c
+          \{ (recur (inc i) (inc depth) start acc)
+          \} (recur (inc i) (dec depth) start acc)
+          \, (if (zero? depth)
+               (recur (inc i) depth (inc i)
+                      (conj acc (str/trim (subs s start i))))
+               (recur (inc i) depth start acc))
+          (recur (inc i) depth start acc))))))
+
+(defn- parse-multiselect-pair
+  "Parse segment 'key : value' into [key value]. Value may contain colons/braces (nested hash)."
+  [segment]
+  (when-let [colon-idx (str/index-of segment ":")]
+    (let [k (str/trim (subs segment 0 colon-idx))
+          v (str/trim (subs segment (inc colon-idx)))]
+      (when (and (seq k) (seq v)
+                 (re-matches #"^[a-zA-Z_][a-zA-Z0-9_-]*$" k))
+        [k v]))))
+
+(defn- jmespath-parse-multiselect-hash
+  "Parse query as { key1: expr1, key2: expr2 } or nested { key: { ... } }. Returns nil if not a multiselect hash."
+  [query]
+  (let [s (str/trim (str query))]
+    (when (and (str/starts-with? s "{") (str/ends-with? s "}"))
+      (let [inner (str/trim (subs s 1 (dec (count s))))]
+        (when (seq inner)
+          (keep parse-multiselect-pair (split-top-level-commas inner)))))))
+
+(defn- jmespath-eval
+  "Evaluate JMESPath query (subset) against data. Returns value or nil."
+  [query data]
+  (let [q (str/trim (str query))]
+    (if-let [pairs (seq (keep identity (jmespath-parse-multiselect-hash q)))]
+      ;; Multi-select hash: { key: expr, ... }
+      (into {} (for [[k expr] pairs]
+                 [k (jmespath-eval expr data)]))
+      (let [tokens (jmespath-tokens q)
+            has-wildcard (some #(= % "[*]") tokens)]
+        (if has-wildcard
+          (jmespath-eval-project data tokens)
+          (jmespath-eval* data tokens))))))
+
+(defn select
+  "Apply a JMESPath query to each document in docs and return a lazy seq of results.
+   query: JMESPath expression string (e.g. \"path\", \"data.title\", \"tasks[*].body\").
+   docs: iterable of document maps with \"path\", \"data\", \"body\", \"frontmatter\",
+   \"tasks\" (or keyword keys). Each document is normalized to string keys before
+   the query is applied. Returns one result per document (the value of the query
+   for that document), in the same order. Supports a JMESPath subset: identifiers,
+   dot (.), bracket index ([n]), wildcard ([*]), and multi-select hash
+   (e.g. {path: path, title: data.title}), including nested hashes (e.g. {path: path, name: {first: data.firstname, last: data.lastname}})."
+  [query docs]
+  (map (fn [doc]
+         (jmespath-eval query (doc->string-keys doc)))
+       docs))
+
+;;; ---------------------------------------------------------------------------
 ;;; Fenced code blocks
 ;;; ---------------------------------------------------------------------------
 

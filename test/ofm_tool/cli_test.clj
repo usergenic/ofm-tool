@@ -21,6 +21,11 @@
     (.delete (clojure.java.io/file root d)))
   (.delete (clojure.java.io/file root)))
 
+(defn- capture-dataview-output
+  "Run dataview with opts and return output as a seq of lines (JSONL rows)."
+  [opts]
+  (str/split-lines (with-out-str (cli/dataview opts))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; find-docs
 ;;; ---------------------------------------------------------------------------
@@ -166,3 +171,79 @@
             (is (= "updated" (get d2 :tag (get d2 "tag"))))))
         (finally
           (cleanup root ["a.md" "b.md"] []))))))
+
+;;; ---------------------------------------------------------------------------
+;;; dataview (DQL over vault)
+;;; ---------------------------------------------------------------------------
+
+(deftest dataview-list-jsonl-basic
+  (testing "dataview LIST over vault-root emits one JSON object per line with vault-relative paths"
+    (let [root (make-temp-root)]
+      (try
+        (core/write-doc (str root "/a.md") "---\ntitle: Doc A\n---\n\n# A")
+        (core/write-doc (str root "/notes/b.md") "# Doc B")
+        (let [out-lines (capture-dataview-output {:vault-root root
+                                                  :query      "LIST"})
+              joined    (str/join "\n" out-lines)]
+          ;; We created two docs, so expect two lines of JSON.
+          (is (= 2 (count out-lines)))
+          ;; Paths should be vault-root-relative.
+          (is (some #(str/includes? % "\"path\":\"a.md\"") out-lines))
+          (is (some #(str/includes? % "\"path\":\"notes/b.md\"") out-lines))
+          ;; JSON objects should start with '{' and end with '}'.
+          (is (every? #(and (str/starts-with? % "{")
+                            (str/ends-with? % "}"))
+                      out-lines))
+          ;; Each line should contain a file object with name.
+          (is (some #(str/includes? % "\"name\":\"a.md\"") out-lines)))
+        (finally
+          (cleanup root ["a.md" "notes/b.md"] ["notes"]))))))
+
+(deftest dataview-requires-query
+  (testing "dataview throws when --query is missing"
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (cli/dataview {:vault-root "/tmp"})))))
+
+(deftest dataview-unsupported-format
+  (testing "dataview rejects unsupported --format values"
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (cli/dataview {:vault-root "/tmp"
+                                :query      "LIST"
+                                :format     "yaml"})))))
+
+(deftest dataview-task-jsonl-projects-task-fields
+  (testing "dataview TASK emits body, checked and file; check-mark only when non-standard"
+    (let [root (make-temp-root)]
+      (try
+        (core/write-doc (str root "/tasks.md")
+                        "- [ ] First task\n- [x] Second task\n- [*] Star task")
+        (let [out-lines (capture-dataview-output {:vault-root root
+                                                  :query      "TASK"})]
+          ;; Three tasks => three JSON lines.
+          (is (= 3 (count out-lines)))
+          ;; Each line should include the exposed fields; internal fields like
+          ;; span/inline-fields should never appear.
+          (is (every? #(str/includes? % "\"path\":\"tasks.md\"") out-lines))
+          (is (some #(str/includes? % "\"body\":\"First task\"") out-lines))
+          (is (some #(str/includes? % "\"body\":\"Second task\"") out-lines))
+          (is (some #(str/includes? % "\"body\":\"Star task\"") out-lines))
+          (is (some #(str/includes? % "\"checked\":false") out-lines))
+          (is (some #(str/includes? % "\"checked\":true") out-lines))
+          ;; Standard check-marks (space and \"x\") should be omitted.
+          (is (every? (fn [l]
+                        (or (not (str/includes? l "\"body\":\"First task\""))
+                            (not (str/includes? l "\"check-mark\""))))
+                      out-lines))
+          (is (every? (fn [l]
+                        (or (not (str/includes? l "\"body\":\"Second task\""))
+                            (not (str/includes? l "\"check-mark\""))))
+                      out-lines))
+          ;; Non-standard check-mark \"*\" should be present.
+          (is (some #(and (str/includes? % "\"body\":\"Star task\"")
+                          (str/includes? % "\"check-mark\":\"*\""))
+                    out-lines))
+          ;; Internal fields should not appear.
+          (is (every? #(not (str/includes? % "\"span\"")) out-lines))
+          (is (every? #(not (str/includes? % "\"inline-fields\"")) out-lines)))
+        (finally
+          (cleanup root ["tasks.md"] []))))))

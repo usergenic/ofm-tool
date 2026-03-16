@@ -130,6 +130,191 @@
       (is (= "val" (get-in data [:nested :key]))))))
 
 ;;; ---------------------------------------------------------------------------
+;;; get-tags / get-tags-from-body
+;;; ---------------------------------------------------------------------------
+
+(deftest get-tags-from-body-basic
+  (testing "inline tags in body yield tag maps with spans"
+    (let [body "See #foo and #bar/baz here."
+          tags (core/get-tags-from-body body)
+          t1 (first tags)
+          t2 (second tags)]
+      (is (= 2 (count tags)))
+      (is (= "foo" (get t1 "tag")))
+      (is (= "bar/baz" (get t2 "tag")))
+      (is (= 1 (get (get t1 "span") "start-line")))
+      (is (<= 1 (get (get t1 "span") "start-column"))))))
+
+(deftest get-tags-from-body-multiple-lines
+  (testing "tags across multiple lines include correct line numbers"
+    (let [body "First line #one\nSecond #two\nThird line"
+          tags (core/get-tags-from-body body)]
+      (is (= 2 (count tags)))
+      (is (= "one" (get (first tags) "tag")))
+      (is (= "two" (get (second tags) "tag")))
+      (is (= 1 (get (get (first tags) "span") "start-line")))
+      (is (= 2 (get (get (second tags) "span") "start-line"))))))
+
+(deftest get-tags-from-body-none
+  (testing "no tags when body has no #tokens"
+    (is (= [] (core/get-tags-from-body "Just plain text with # but not a tag.")))))
+
+(deftest get-tags-frontmatter-only
+  (testing "get-tags uses tags key from frontmatter when present"
+    (let [doc "---\ntags: [a, b, c]\n---\n\nBody with no tags."
+          tags (core/get-tags doc)]
+      (is (= ["a" "b" "c"] tags))))
+  (testing "non-seq tags value is treated as single tag"
+    (let [doc "---\ntags: single\n---\n\nBody."
+          tags (core/get-tags doc)]
+      (is (= ["single"] tags)))))
+
+(deftest get-tags-body-only
+  (testing "get-tags returns inline tags when no frontmatter tags"
+    (let [doc "# Heading\n\nSee #foo and #bar."
+          tags (core/get-tags doc)]
+      (is (= ["foo" "bar"] tags)))))
+
+(deftest get-tags-frontmatter-and-body
+  (testing "get-tags concatenates frontmatter tags and body tags"
+    (let [doc "---\ntags: [a, b]\n---\n\nBody with #c and #d."
+          tags (core/get-tags doc)]
+      (is (= ["a" "b" "c" "d"] tags)))))
+
+;;; ---------------------------------------------------------------------------
+;;; resolve-wikilink
+;;; ---------------------------------------------------------------------------
+
+(deftest resolve-wikilink-basename
+  (testing "resolves wikilink by note name to unique basename match"
+    (let [paths ["notes/a.md" "notes/b.md" "other/c.md"]
+          src   "notes/x.md"]
+      (is (= "notes/b.md" (core/resolve-wikilink paths src "[[b]]")))
+      (is (= "notes/a.md" (core/resolve-wikilink paths src "[[a|Alias]]")))))
+
+  (testing "when multiple matches, prefers same directory as source"
+    (let [paths ["notes/a.md" "other/a.md"]
+          src   "notes/x.md"]
+      (is (= "notes/a.md" (core/resolve-wikilink paths src "[[a]]")))))
+
+  (testing "returns nil when no match"
+    (let [paths ["notes/a.md"]
+          src   "notes/x.md"]
+      (is (nil? (core/resolve-wikilink paths src "[[missing]]"))))))
+
+(deftest resolve-wikilink-path-like
+  (testing "path-like wikilink is treated as relative path from source directory"
+    (let [paths ["notes/projects/a.md" "notes/x.md"]
+          src   "notes/index.md"]
+      (is (= "notes/projects/a.md"
+             (core/resolve-wikilink paths src "[[projects/a]]")))
+      ;; with explicit extension
+      (is (= "notes/projects/a.md"
+             (core/resolve-wikilink paths src "[[projects/a.md]]"))))))
+
+;;; ---------------------------------------------------------------------------
+;;; get-data
+;;; ---------------------------------------------------------------------------
+
+(deftest get-data-frontmatter-only
+  (testing "source with only frontmatter returns frontmatter data with string keys"
+    (let [source "---\ntitle: My Note\nauthor: Alice\n---\n\n# Body"
+          data (core/get-data source)]
+      (is (= "My Note" (get data "title")))
+      (is (= "Alice" (get data "author"))))))
+
+(deftest get-data-inline-fields-only
+  (testing "source with only inline fields returns field data"
+    (let [source "title:: Doc Title\nauthor:: Bob"
+          data (core/get-data source)]
+      (is (= "Doc Title" (get data "title")))
+      (is (= "Bob" (get data "author"))))))
+
+(deftest get-data-merge-same-key-list
+  (testing "same key in frontmatter and inline field becomes list (frontmatter first)"
+    (let [source "---\ntitle: From YAML\n---\n\n# Doc\ntitle:: From inline"
+          data (core/get-data source)]
+      (is (= ["From YAML" "From inline"] (get data "title"))))
+  (testing "same key in multiple inline fields becomes list"
+    (let [source "tag:: a\ntag:: b\ntag:: c"
+          data (core/get-data source)]
+      (is (= ["a" "b" "c"] (get data "tag")))))))
+
+(deftest get-data-merge-mixed
+  (testing "single-value keys stay single; duplicate keys become lists"
+    (let [source "---\ntitle: One\nauthor: Alice\n---\n\ntitle:: Two\nbody text"
+          data (core/get-data source)]
+      (is (= ["One" "Two"] (get data "title")))
+      (is (= "Alice" (get data "author"))))))
+
+(deftest get-data-empty
+  (testing "source with no frontmatter and no inline fields returns empty map"
+    (is (= {} (core/get-data "# Just a heading\n\nParagraph.")))))
+
+;;; ---------------------------------------------------------------------------
+;;; select (JMESPath)
+;;; ---------------------------------------------------------------------------
+
+(deftest select-identity-and-field
+  (testing "select returns lazy seq of query results per document"
+    (let [docs [{"path" "a.md" "data" {"title" "Doc A"} "body" "Body A" "frontmatter" nil "tasks" []}
+                 {"path" "b.md" "data" {"title" "Doc B"} "body" "Body B" "frontmatter" nil "tasks" []}]]
+      (is (= ["a.md" "b.md"] (vec (core/select "path" docs))))
+      (is (= ["Doc A" "Doc B"] (vec (core/select "data.title" docs)))))))
+
+(deftest select-accepts-keyword-keys
+  (testing "select normalizes keyword keys on document maps"
+    (let [docs [{:path "x.md" :data {:title "X"} :body "" :frontmatter nil :tasks []}]]
+      (is (= ["x.md"] (vec (core/select "path" docs))))
+      (is (= ["X"] (vec (core/select "data.title" docs)))))))
+
+(deftest select-bracket-index
+  (testing "select supports bracket index notation"
+    (let [docs [{"path" "t.md" "data" {} "body" "" "frontmatter" nil
+                 "tasks" [{"body" "First"} {"body" "Second"}]}]]
+      (is (= "First" (first (core/select "tasks[0].body" docs))))
+      (is (= "Second" (first (core/select "tasks[1].body" docs)))))))
+
+(deftest select-wildcard
+  (testing "select supports [*] wildcard projection"
+    (let [docs [{"path" "t.md" "data" {} "body" "" "frontmatter" nil
+                 "tasks" [{"body" "A"} {"body" "B"}]}]]
+      (is (= [["A" "B"]] (vec (core/select "tasks[*].body" docs)))))))
+
+(deftest select-lazy
+  (testing "select returns lazy seq"
+    (let [docs (map (fn [i] {"path" (str i ".md") "data" {} "body" "" "frontmatter" nil "tasks" []})
+                    (range 3))]
+      (is (seq? (core/select "path" docs)))
+      (is (= "0.md" (first (core/select "path" docs)))))))
+
+(deftest select-combine-path-and-title
+  (testing "combine two select results to get a seq of maps with path and data.title"
+    (let [docs [{"path" "a.md" "data" {"title" "Doc A"} "body" "" "frontmatter" nil "tasks" []}
+                 {"path" "b.md" "data" {"title" "Doc B"} "body" "" "frontmatter" nil "tasks" []}]]
+      (is (= [{"path" "a.md" "title" "Doc A"}
+              {"path" "b.md" "title" "Doc B"}]
+             (map (fn [path title] {"path" path "title" title})
+                  (core/select "path" docs)
+                  (core/select "data.title" docs)))))))
+
+(deftest select-multiselect-hash
+  (testing "single query can build a map with multi-select hash {key: expr, ...}"
+    (let [docs [{"path" "a.md" "data" {"title" "Doc A"} "body" "" "frontmatter" nil "tasks" []}
+                 {"path" "b.md" "data" {"title" "Doc B"} "body" "" "frontmatter" nil "tasks" []}]]
+      (is (= [{"path" "a.md" "title" "Doc A"}
+              {"path" "b.md" "title" "Doc B"}]
+             (vec (core/select "{path: path, title: data.title}" docs)))))))
+
+(deftest select-multiselect-hash-nested
+  (testing "multi-select hash can nest: {path: path, name: {first: data.firstname, last: data.lastname}}"
+    (let [docs [{"path" "a.md" "data" {"firstname" "Alice" "lastname" "Ames"} "body" "" "frontmatter" nil "tasks" []}
+                 {"path" "b.md" "data" {"firstname" "Bob" "lastname" "Brown"} "body" "" "frontmatter" nil "tasks" []}]]
+      (is (= [{"path" "a.md" "name" {"first" "Alice" "last" "Ames"}}
+              {"path" "b.md" "name" {"first" "Bob" "last" "Brown"}}]
+             (vec (core/select "{path: path, name: {first: data.firstname, last: data.lastname}}" docs)))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; update-frontmatter
 ;;; ---------------------------------------------------------------------------
 
@@ -467,6 +652,171 @@
   (testing "returns empty list when no code blocks"
     (let [doc "Just plain text.\n\nNo code here."]
       (is (= [] (core/get-codeblocks doc))))))
+
+;;; ---------------------------------------------------------------------------
+;;; get-inline-fields
+;;; ---------------------------------------------------------------------------
+
+(deftest get-inline-fields-plain
+  (testing "extracts plain inline field with name, value and span"
+    (let [body "first name:: Bob"
+          props (core/get-inline-fields body)
+          p (first props)
+          span (get p "span")]
+      (is (= 1 (count props)))
+      (is (= "first name" (get p "name")))
+      (is (= "Bob" (get p "value")))
+      (is (= 1 (get span "start-line")))
+      (is (= 1 (get span "start-column")))
+      (is (= 1 (get span "end-line")))
+      (is (= 16 (get span "end-column"))))))
+
+(deftest get-inline-fields-plain-leading-space
+  (testing "plain field with leading whitespace"
+    (let [body "   key:: value"
+          props (core/get-inline-fields body)
+          p (first props)]
+      (is (= 1 (count props)))
+      (is (= "key" (get p "name")))
+      (is (= "value" (get p "value"))))))
+
+(deftest get-inline-fields-bracketed
+  (testing "extracts bracketed inline field"
+    (let [body "Some call him \"[first name:: Bob]\""
+          props (core/get-inline-fields body)
+          p (first props)
+          span (get p "span")]
+      (is (= 1 (count props)))
+      (is (= "first name" (get p "name")))
+      (is (= "Bob" (get p "value")))
+      (is (= 1 (get span "start-line")))
+      (is (= 16 (get span "start-column")))
+      (is (= 33 (get span "end-column"))))))
+
+(deftest get-inline-fields-both-forms
+  (testing "extracts both plain and bracketed on different lines"
+    (let [body "title:: My Note\n\nParagraph with [author:: Alice] here."
+          props (core/get-inline-fields body)]
+      (is (= 2 (count props)))
+      (is (= "title" (get (first props) "name")))
+      (is (= "My Note" (get (first props) "value")))
+      (is (= "author" (get (second props) "name")))
+      (is (= "Alice" (get (second props) "value")))
+      (is (= 1 (get (get (first props) "span") "start-line")))
+      (is (= 3 (get (get (second props) "span") "start-line"))))))
+
+(deftest get-inline-fields-none
+  (testing "returns empty list when no inline fields"
+    (is (= [] (core/get-inline-fields "Just text with no colons here.")))))
+
+(deftest get-inline-fields-bracketed-not-plain
+  (testing "line with only [name:: value] is bracketed only, not plain"
+    (let [body "[first name:: Bob]"
+          props (core/get-inline-fields body)]
+      (is (= 1 (count props)))
+      (is (= "first name" (get (first props) "name")))
+      (is (= "Bob" (get (first props) "value"))))))
+
+(deftest get-inline-fields-skips-task-lines
+  (testing "inline fields on task lines are not included in body's get-inline-fields"
+    (let [body "title:: Doc Title\n- [ ] Buy milk due:: tomorrow\nauthor:: Alice"
+          fields (core/get-inline-fields body)]
+      (is (= 2 (count fields)))
+      (is (= "title" (get (first fields) "name")))
+      (is (= "Doc Title" (get (first fields) "value")))
+      (is (= "author" (get (second fields) "name")))
+      (is (= "Alice" (get (second fields) "value")))
+      (is (nil? (some #(= "Buy milk due" (get % "name")) fields))))))
+
+;;; ---------------------------------------------------------------------------
+;;; get-tasks
+;;; ---------------------------------------------------------------------------
+
+(deftest get-tasks-unchecked
+  (testing "extracts unchecked task with body, checked, check-mark and span"
+    (let [body "- [ ] Pickup milk from the store"
+          tasks (core/get-tasks body)
+          t (first tasks)
+          span (get t "span")]
+      (is (= 1 (count tasks)))
+      (is (= "Pickup milk from the store" (get t "body")))
+      (is (= false (get t "checked")))
+      (is (= " " (get t "check-mark")))
+      (is (= 1 (get span "start-line")))
+      (is (= 1 (get span "start-column")))
+      (is (= 1 (get span "end-line")))
+      (is (= 32 (get span "end-column"))))))
+
+(deftest get-tasks-checked-x
+  (testing "extracts checked task with [x]"
+    (let [body "- [x] Done with groceries"
+          tasks (core/get-tasks body)
+          t (first tasks)]
+      (is (= 1 (count tasks)))
+      (is (= "Done with groceries" (get t "body")))
+      (is (= true (get t "checked")))
+      (is (= "x" (get t "check-mark"))))))
+
+(deftest get-tasks-checked-star
+  (testing "extracts checked task with [*]"
+    (let [body "* [*] Completed"
+          tasks (core/get-tasks body)
+          t (first tasks)]
+      (is (= 1 (count tasks)))
+      (is (= "Completed" (get t "body")))
+      (is (= true (get t "checked")))
+      (is (= "*" (get t "check-mark"))))))
+
+(deftest get-tasks-multiple
+  (testing "extracts multiple tasks across lines"
+    (let [body "- [ ] First\n- [x] Second\n* [ ] Third"
+          tasks (core/get-tasks body)]
+      (is (= 3 (count tasks)))
+      (is (= "First" (get (first tasks) "body")))
+      (is (= "Second" (get (second tasks) "body")))
+      (is (= "Third" (get (nth tasks 2) "body")))
+      (is (= false (get (first tasks) "checked")))
+      (is (= true (get (second tasks) "checked")))
+      (is (= 1 (get (get (first tasks) "span") "start-line")))
+      (is (= 2 (get (get (second tasks) "span") "start-line")))
+      (is (= 3 (get (get (nth tasks 2) "span") "start-line"))))))
+
+(deftest get-tasks-none
+  (testing "returns empty list when no tasks"
+    (let [body "Just a normal bullet\n- no checkbox here"]
+      (is (= [] (core/get-tasks body))))))
+
+(deftest get-tasks-plus-bullet
+  (testing "plus bullet is accepted"
+    (let [body "+ [ ] Task with plus"
+          tasks (core/get-tasks body)
+          t (first tasks)]
+      (is (= 1 (count tasks)))
+      (is (= "Task with plus" (get t "body"))))))
+
+(deftest get-tasks-ignores-markdown-links
+  (testing "list items that are markdown links are not treated as tasks"
+    (let [body "- [Link](docs/file.md)\n- [ ] Real task"
+          tasks (core/get-tasks body)]
+      (is (= 1 (count tasks)))
+      (is (= "Real task" (get (first tasks) "body"))))))
+
+(deftest get-tasks-inline-fields
+  (testing "each task map includes inline-fields from task body"
+    (let [body "- [ ] Buy milk due:: tomorrow"
+          tasks (core/get-tasks body)
+          t (first tasks)
+          fields (get t "inline-fields")]
+      (is (= 1 (count tasks)))
+      (is (vector? fields))
+      (is (= 1 (count fields)))
+      (is (= "Buy milk due" (get (first fields) "name")))
+      (is (= "tomorrow" (get (first fields) "value")))))
+  (testing "task with no inline fields has empty inline-fields list"
+    (let [body "- [x] Simple task"
+          tasks (core/get-tasks body)
+          t (first tasks)]
+      (is (= [] (get t "inline-fields"))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; update-span
